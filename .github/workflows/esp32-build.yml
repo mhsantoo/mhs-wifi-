@@ -308,12 +308,58 @@ jobs:
           if aj != {exp_json}:
               sys.exit(f"ArduinoJson mismatch: {aj} != {exp_json}")
 
-          fw_pkg = sorted(d for d in pkg_root.glob("framework-arduinoespressif32*") if d.is_dir() and not d.name.startswith("framework-arduinoespressif32-libs"))[0]
-          fw_libs = sorted(pkg_root.glob("framework-arduinoespressif32-libs*"))[0]
-          gen_part = sorted(pkg_root.glob("framework-arduinoespressif32*/tools/gen_esp32part.py"))[0]
-          esptool_py = (sorted(pkg_root.glob("tool-esptoolpy*/esptool.py")) or sorted(pkg_root.glob("tool-esptoolpy*/esptool")))[0]
-          mklittlefs = sorted(pkg_root.glob("tool-mklittlefs*/mklittlefs"))[0]
-          boot_app0 = next(iter(sorted(pkg_root.glob("framework-arduinoespressif32*/tools/partitions/boot_app0.bin"))), None)
+         def find_required(label, candidates):
+    candidates = sorted(set(candidates))
+    if not candidates:
+        available = sorted(p.name for p in pkg_root.iterdir())
+        sys.exit(
+            f"ERROR: {label} not found.\n"
+            f"PlatformIO packages: {available}"
+        )
+    return candidates[0]
+
+fw_pkg = find_required(
+    "Arduino framework",
+    [
+        p for p in pkg_root.glob("framework-arduinoespressif32*")
+        if p.is_dir() and "libs" not in p.name
+    ]
+)
+
+gen_part = find_required(
+    "gen_esp32part.py",
+    pkg_root.rglob("gen_esp32part.py")
+)
+
+esptool_candidates = list(pkg_root.rglob("esptool.py"))
+if not esptool_candidates:
+    esptool_candidates = [
+        p for p in pkg_root.rglob("esptool")
+        if p.is_file()
+    ]
+
+esptool_py = find_required("esptool", esptool_candidates)
+
+mklittlefs = find_required(
+    "mklittlefs",
+    [
+        p for p in pkg_root.rglob("mklittlefs")
+        if p.is_file()
+    ]
+)
+
+boot_candidates = list(pkg_root.rglob("boot_app0.bin"))
+boot_app0 = boot_candidates[0] if boot_candidates else None
+
+if boot_app0_req and not boot_app0:
+    sys.exit("ERROR: boot_app0.bin missing")
+
+with github_env.open("a", encoding="utf-8") as fh:
+    fh.write(f"FW_PKG_DIR={fw_pkg}\n")
+    fh.write(f"GEN_ESP32PART={gen_part}\n")
+    fh.write(f"ESPTOOL_PY={esptool_py}\n")
+    fh.write(f"MKLITTLEFS={mklittlefs}\n")
+    fh.write(f"BOOT_APP0={boot_app0 or ''}\n")
           if boot_app0_req and not boot_app0:
               sys.exit("boot_app0.bin missing")
           with github_env.open("a", encoding="utf-8") as fh:
