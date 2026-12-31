@@ -1,0 +1,425 @@
+name: Build and Verify SANTO HOTSPOT v1.0.0 (ESP32-S3 N16R8)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/esp32-build.yml"
+      - "SANTO_HOTSPOT_v1.0.0_SOURCE.zip"
+      - "santo-hotspot-v1.0.0/**"
+      - "platformio.ini"
+      - "partitions.csv"
+      - "src/**"
+      - "include/**"
+      - "data/**"
+      - "web_src/**"
+      - "scripts/**"
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIO_ENV: santo-hotspot-s3-n16r8
+  SOURCE_ZIP: SANTO_HOTSPOT_v1.0.0_SOURCE.zip
+  EXPECTED_ZIP_ROOT: santo-hotspot-v1.0.0
+  EXPECTED_ARDUINO_VERSION: "3.3.12"
+  EXPECTED_IDF_VERSION: "5.5.5"
+  EXPECTED_ARDUINOJSON_VERSION: "7.4.3"
+  EXPECTED_FLASH_BYTES: "16777216"
+  EXPECTED_APP_MAX_BYTES: "3145728"
+  EXPECTED_PSRAM_BYTES: "8388608"
+  EXPECTED_FLASH_MODE: "dio"
+  EXPECTED_FLASH_FREQ: "80m"
+  EXPECTED_MEMORY_TYPE: "dio_opi"
+  EXPECTED_FS_TYPE: "littlefs"
+  MERGED_BIN_NAME: SANTO_HOTSPOT_ESP32S3_N16R8_v1.0.0.bin
+  LOG_DIR: ci_logs
+  STAGE_DIR: artifacts
+  PART_MANIFEST: ci_logs/partitions_expected.json
+
+jobs:
+  build-and-verify:
+    name: Build, Verify & Package (ESP32-S3 N16R8)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Audit ZIP structure, resolve project source, and exclude legacy BINs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR" "$STAGE_DIR"
+
+          python3 - <<'PY' | tee "$LOG_DIR/zip_audit.log"
+          import hashlib, os, pathlib, re, shutil, sys, zipfile
+
+          repo_root = pathlib.Path(".").resolve()
+          zip_path = repo_root / os.environ["SOURCE_ZIP"]
+          expected_root = os.environ["EXPECTED_ZIP_ROOT"]
+          github_env = pathlib.Path(os.environ["GITHUB_ENV"])
+
+          required_rel_files = [
+              "platformio.ini", "partitions.csv", "src/main.cpp", "src/storage_fs.cpp",
+              "include/app_version.h", "web_src/index.html", "web_src/admin.html",
+              "data/www/index.html.gz", "data/www/admin.html.gz",
+              "scripts/compress_web.py", "scripts/verify_project.py", "scripts/fetch_ca_bundle.py",
+          ]
+
+          def fail(msg: str) -> None:
+              print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def sha256_bytes(data: bytes) -> str:
+              return hashlib.sha256(data).hexdigest()
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          legacy_bins = sorted(str(p.relative_to(repo_root)) for p in repo_root.glob("*.bin") if p.is_file())
+          print(f"Legacy root-level .bin files detected (STRICTLY EXCLUDED): {legacy_bins}")
+
+          zip_prefix, zip_file_hashes = None, {}
+          if zip_path.exists():
+              if not zipfile.is_zipfile(zip_path):
+                  fail(f"{zip_path.name} is not a valid ZIP archive")
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  bad = zf.testzip()
+                  if bad is not None:
+                      fail(f"ZIP CRC integrity failure on member: {bad}")
+                  infos = zf.infolist()
+                  if not infos:
+                      fail("ZIP archive is empty")
+                  seen, top_roots, has_root_files, file_entries = set(), set(), False, []
+                  for info in infos:
+                      nm = info.filename
+                      if nm in seen or "\\" in nm or "\x00" in nm:
+                          fail(f"Unsafe or duplicate ZIP entry: {nm!r}")
+                      seen.add(nm)
+                      pure = pathlib.PurePosixPath(nm)
+                      if pure.is_absolute() or ".." in pure.parts or (pure.parts and re.match(r"^[A-Za-z]:$", pure.parts[0])):
+                          fail(f"Unsafe path in ZIP entry: {nm}")
+                      if (info.flag_bits & 0x1) or (((info.external_attr >> 16) & 0o170000) == 0o120000) or nm.lower().endswith(".bin"):
+                          fail(f"Forbidden ZIP entry (encrypted/symlink/bin): {nm}")
+                      if info.is_dir():
+                          if pure.parts:
+                              top_roots.add(pure.parts[0])
+                      else:
+                          if info.file_size == 0:
+                              fail(f"Zero-byte file in ZIP: {nm}")
+                          if len(pure.parts) == 1:
+                              has_root_files = True
+                          elif pure.parts:
+                              top_roots.add(pure.parts[0])
+                          file_entries.append(info)
+                  if not has_root_files and len(top_roots) == 1 and next(iter(top_roots)) == expected_root:
+                      zip_prefix = expected_root + "/"
+                  elif "platformio.ini" in seen:
+                      zip_prefix = ""
+                  else:
+                      fail(f"Unexpected ZIP layout: top_roots={sorted(top_roots)}")
+                  rel_set = set()
+                  for info in file_entries:
+                      rel = info.filename[len(zip_prefix):] if zip_prefix else info.filename
+                      rel_set.add(rel)
+                      zip_file_hashes[rel] = sha256_bytes(zf.read(info.filename))
+                  missing = [r for r in required_rel_files if r not in rel_set]
+                  if missing:
+                      fail(f"ZIP missing required files: {missing}")
+
+          root_pio = repo_root / "platformio.ini"
+          sub_pio = repo_root / expected_root / "platformio.ini"
+          if root_pio.is_file():
+              project_dir = repo_root
+          elif sub_pio.is_file():
+              project_dir = repo_root / expected_root
+          elif zip_path.exists():
+              extract_base = repo_root / "_ci_extracted"
+              if extract_base.exists():
+                  shutil.rmtree(extract_base)
+              target_root = extract_base / expected_root
+              target_root.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  for info in zf.infolist():
+                      rel = info.filename[len(zip_prefix):] if zip_prefix else info.filename
+                      if not rel:
+                          continue
+                      dest = (target_root / rel).resolve()
+                      if not str(dest).startswith(str(target_root.resolve()) + os.sep) and dest != target_root.resolve():
+                          fail(f"Path traversal: {info.filename}")
+                      if info.is_dir():
+                          dest.mkdir(parents=True, exist_ok=True)
+                      else:
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          dest.write_bytes(zf.read(info.filename))
+                          if sha256_file(dest) != zip_file_hashes[rel]:
+                              fail(f"SHA-256 mismatch after extract: {rel}")
+              project_dir = target_root
+          else:
+              fail("No project found in repository.")
+
+          for rel in required_rel_files:
+              p = project_dir / rel
+              if not p.is_file() or p.stat().st_size == 0:
+                  fail(f"Missing or empty: {p}")
+
+          with github_env.open("a", encoding="utf-8") as fh:
+              fh.write(f"PROJECT_DIR={project_dir}\n")
+              fh.write(f"LEGACY_BINS_FOUND={','.join(legacy_bins)}\n")
+          print(f"Resolved PROJECT_DIR={project_dir}")
+          PY
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ env.EXPECTED_ARDUINO_VERSION }}-${{ env.EXPECTED_IDF_VERSION }}-${{ hashFiles('**/platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-${{ env.EXPECTED_ARDUINO_VERSION }}-${{ env.EXPECTED_IDF_VERSION }}-
+
+      - name: Install PlatformIO Core
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "platformio>=6.1.16,<7"
+          pio --version | tee "$LOG_DIR/pio_version.log"
+
+      - name: Compress web assets and run static checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$PROJECT_DIR" && python3 scripts/compress_web.py) | tee "$LOG_DIR/compress_web.log"
+          (cd "$PROJECT_DIR" && python3 scripts/verify_project.py) | tee "$LOG_DIR/verify_project.log"
+
+      - name: Parse and verify partitions.csv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$LOG_DIR/partitions_csv_check.log"
+          import csv, json, os, pathlib, re, sys
+          project_dir = pathlib.Path(os.environ["PROJECT_DIR"])
+          manifest_path = pathlib.Path(os.environ["PART_MANIFEST"])
+          flash_bytes = int(os.environ["EXPECTED_FLASH_BYTES"])
+          app_max_bytes = int(os.environ["EXPECTED_APP_MAX_BYTES"])
+          github_env = pathlib.Path(os.environ["GITHUB_ENV"])
+
+          TYPE_MAP = {"app": 0x00, "data": 0x01}
+          SUBTYPE_MAP = {
+              0x00: {"factory": 0x00, "test": 0x20, **{f"ota_{i}": 0x10 + i for i in range(16)}},
+              0x01: {"ota": 0x00, "phy": 0x01, "nvs": 0x02, "coredump": 0x03, "nvs_keys": 0x04, "efuse": 0x05, "undefined": 0x06, "esphttpd": 0x80, "fat": 0x81, "spiffs": 0x82, "littlefs": 0x83},
+          }
+          FLAGS_MAP = {"encrypted": 0x01, "readonly": 0x02}
+
+          def parse_size(s):
+              s = s.strip()
+              m = 1024 if s[-1:] in "Kk" else (1024 * 1024 if s[-1:] in "Mm" else 1)
+              return int(s[:-1] if m > 1 else s, 0) * m
+
+          entries, seen, nxt = [], set(), 0x9000
+          for ln, raw in enumerate((project_dir / "partitions.csv").read_text(encoding="utf-8").splitlines(), 1):
+              st = raw.strip()
+              if not st or st.startswith("#"):
+                  continue
+              cols = [c.strip() for c in next(csv.reader([st]))]
+              name, ts, ss, os_, szs = cols[:5]
+              fs = cols[5] if len(cols) == 6 else ""
+              ptype = TYPE_MAP[ts.lower()] if ts.lower() in TYPE_MAP else int(ts, 0)
+              sub = SUBTYPE_MAP.get(ptype, {}).get(ss.lower(), int(ss, 0) if re.match(r"^(0x|\d)", ss) else -1)
+              if sub < 0 or name in seen:
+                  sys.exit(f"Invalid partition line {ln}")
+              seen.add(name)
+              size = parse_size(szs)
+              align = 0x10000 if ptype == 0x00 else 0x1000
+              off = parse_size(os_) if os_ else ((nxt + align - 1) // align) * align
+              flags = 0
+              for tok in fs.split(":"):
+                  if tok.strip():
+                      flags |= FLAGS_MAP[tok.strip().lower()]
+              if off < 0x9000 or off % align != 0 or size <= 0 or size % 0x1000 != 0 or off + size > flash_bytes:
+                  sys.exit(f"Bad bounds on {name}")
+              entries.append({"name": name, "type": ptype, "subtype": sub, "offset": off, "size": size, "flags": flags})
+              nxt = max(nxt, off + size)
+
+          ordered = sorted(entries, key=lambda e: e["offset"])
+          for a, b in zip(ordered, ordered[1:]):
+              if a["offset"] + a["size"] > b["offset"]:
+                  sys.exit(f"Overlap: {a['name']} / {b['name']}")
+          otadata = [e for e in ordered if e["type"] == 0x01 and e["subtype"] == 0x00]
+          factory = [e for e in ordered if e["type"] == 0x00 and e["subtype"] == 0x00]
+          ota0 = [e for e in ordered if e["type"] == 0x00 and e["subtype"] == 0x10]
+          fs_l = [e for e in ordered if e["type"] == 0x01 and e["subtype"] in (0x82, 0x83)]
+          if len(ota0) != 1 or len(fs_l) != 1 or ota0[0]["size"] != app_max_bytes:
+              sys.exit("Expected single ota_0 (3MB) and single spiffs/littlefs partition")
+          boot_app0_req = bool(otadata) and not bool(factory)
+          manifest_path.parent.mkdir(parents=True, exist_ok=True)
+          manifest_path.write_text(json.dumps({
+              "flash_bytes": flash_bytes, "boot_app0_required": boot_app0_req,
+              "entries": ordered, "otadata": otadata[0] if otadata else None,
+              "app0": ota0[0], "fs": fs_l[0],
+          }, indent=2), encoding="utf-8")
+          with github_env.open("a", encoding="utf-8") as fh:
+              fh.write(f"BOOT_APP0_REQUIRED={'true' if boot_app0_req else 'false'}\n")
+          print(f"Verified {len(ordered)} partitions; boot_app0_required={boot_app0_req}")
+          PY
+
+      - name: Install PlatformIO packages and verify versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$PROJECT_DIR" && pio pkg install -e "$PIO_ENV") | tee "$LOG_DIR/pio_pkg_install.log"
+          python3 - <<'PY' | tee "$LOG_DIR/framework_versions.log"
+          import json, os, pathlib, re, sys
+          pkg_root = pathlib.Path.home() / ".platformio" / "packages"
+          project_dir = pathlib.Path(os.environ["PROJECT_DIR"])
+          pio_env = os.environ["PIO_ENV"]
+          exp_ard, exp_idf, exp_json = os.environ["EXPECTED_ARDUINO_VERSION"], os.environ["EXPECTED_IDF_VERSION"], os.environ["EXPECTED_ARDUINOJSON_VERSION"]
+          boot_app0_req = os.environ["BOOT_APP0_REQUIRED"] == "true"
+          github_env = pathlib.Path(os.environ["GITHUB_ENV"])
+
+          def ver(path, prefix):
+              txt = path.read_text(encoding="utf-8", errors="ignore")
+              return ".".join(re.search(rf"#define\s+{prefix}_{k}\s+(\d+)", txt).group(1) for k in ("MAJOR", "MINOR", "PATCH"))
+
+          ard = {ver(h, "ESP_ARDUINO_VERSION") for h in pkg_root.glob("framework-arduinoespressif32*/**/esp_arduino_version.h")}
+          if ard != {exp_ard}:
+              sys.exit(f"Arduino-ESP32 mismatch: {ard} != {exp_ard}")
+          idf_hdrs = sorted(pkg_root.glob("framework-arduinoespressif32*/**/esp32s3/**/esp_idf_version.h")) or sorted(pkg_root.glob("framework-arduinoespressif32*/**/esp_idf_version.h"))
+          idf = {ver(h, "ESP_IDF_VERSION") for h in idf_hdrs}
+          if idf != {exp_idf}:
+              sys.exit(f"ESP-IDF mismatch: {idf} != {exp_idf}")
+          aj = {str(json.loads((d / "library.json").read_text(encoding="utf-8")).get("version")) for d in (project_dir / ".pio/libdeps" / pio_env).glob("ArduinoJson*") if (d / "library.json").is_file()}
+          if aj != {exp_json}:
+              sys.exit(f"ArduinoJson mismatch: {aj} != {exp_json}")
+
+          fw_pkg = sorted(d for d in pkg_root.glob("framework-arduinoespressif32*") if d.is_dir() and not d.name.startswith("framework-arduinoespressif32-libs"))[0]
+          fw_libs = sorted(pkg_root.glob("framework-arduinoespressif32-libs*"))[0]
+          gen_part = sorted(pkg_root.glob("framework-arduinoespressif32*/tools/gen_esp32part.py"))[0]
+          esptool_py = (sorted(pkg_root.glob("tool-esptoolpy*/esptool.py")) or sorted(pkg_root.glob("tool-esptoolpy*/esptool")))[0]
+          mklittlefs = sorted(pkg_root.glob("tool-mklittlefs*/mklittlefs"))[0]
+          boot_app0 = next(iter(sorted(pkg_root.glob("framework-arduinoespressif32*/tools/partitions/boot_app0.bin"))), None)
+          if boot_app0_req and not boot_app0:
+              sys.exit("boot_app0.bin missing")
+          with github_env.open("a", encoding="utf-8") as fh:
+              fh.write(f"FW_PKG_DIR={fw_pkg}\nFW_LIBS_DIR={fw_libs}\nGEN_ESP32PART={gen_part}\nESPTOOL_PY={esptool_py}\nMKLITTLEFS={mklittlefs}\nBOOT_APP0={boot_app0 or ''}\n")
+          print(f"Verified Arduino-ESP32={exp_ard}, ESP-IDF={exp_idf}, ArduinoJson={exp_json}")
+          PY
+
+      - name: Compile firmware and build LittleFS image
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$PROJECT_DIR" && pio run -e "$PIO_ENV" -t compiledb) 2>&1 | tee "$LOG_DIR/compiledb.log"
+          (cd "$PROJECT_DIR" && pio run -e "$PIO_ENV" -v) 2>&1 | tee "$LOG_DIR/build_firmware.log"
+          (cd "$PROJECT_DIR" && pio run -e "$PIO_ENV" -t buildfs -v) 2>&1 | tee "$LOG_DIR/build_fs.log"
+          BUILD_DIR="$PROJECT_DIR/.pio/build/$PIO_ENV"
+          for f in bootloader.bin partitions.bin firmware.bin littlefs.bin; do test -s "$BUILD_DIR/$f"; done
+
+      - name: Verify headers, partitions.bin, LittleFS, merge 16 MB BIN & stage artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GEN_ESP32PART" --verify "$PROJECT_DIR/.pio/build/$PIO_ENV/partitions.bin" | tee "$LOG_DIR/gen_esp32part_verify.log"
+          python3 - <<'PY' | tee "$LOG_DIR/merge_and_verify.log"
+          import gzip, hashlib, json, os, pathlib, struct, subprocess, sys, tempfile, zlib
+          project_dir = pathlib.Path(os.environ["PROJECT_DIR"]).resolve()
+          pio_env = os.environ["PIO_ENV"]
+          build_dir = project_dir / ".pio" / "build" / pio_env
+          stage_dir = pathlib.Path(os.environ["STAGE_DIR"])
+          esptool = os.environ["ESPTOOL_PY"]
+          mklittlefs = os.environ["MKLITTLEFS"]
+          exp_freq = os.environ["EXPECTED_FLASH_FREQ"]
+          exp_idf = os.environ["EXPECTED_IDF_VERSION"]
+          merged_name = os.environ["MERGED_BIN_NAME"]
+          boot_app0_path = pathlib.Path(os.environ["BOOT_APP0"]) if os.environ.get("BOOT_APP0") else None
+          manifest = json.loads(pathlib.Path(os.environ["PART_MANIFEST"]).read_text(encoding="utf-8"))
+
+          MODES = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}
+          SIZES = {0: "1MB", 1: "2MB", 2: "4MB", 3: "8MB", 4: "16MB", 5: "32MB", 6: "64MB", 7: "128MB"}
+          FREQS = {0x0: "40m", 0x1: "26m", 0x2: "20m", 0xF: "80m"}
+          for nm in ("bootloader.bin", "firmware.bin"):
+              data = (build_dir / nm).read_bytes()
+              magic, _, fmode, fsz_freq, _, _, _, chip_id, _, _, _, _, _ = struct.unpack_from("<BBBBIB3sHBHH4sB", data, 0)
+              if magic != 0xE9 or chip_id != 9 or MODES.get(fmode) != "dio" or SIZES.get((fsz_freq >> 4) & 0xF) != "16MB" or FREQS.get(fsz_freq & 0xF) != exp_freq:
+                  sys.exit(f"{nm} header mismatch")
+
+          fw_bytes = (build_dir / "firmware.bin").read_bytes()
+          magic_w, _, _, _, _, _, _, idf_raw, _ = struct.unpack_from("<II8s32s32s16s16s32s32s", fw_bytes, 32)
+          idf_s = idf_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+          if magic_w != 0xABCD5432 or not (idf_s == f"v{exp_idf}" or idf_s.startswith(f"v{exp_idf}-")):
+              sys.exit(f"esp_app_desc_t idf_ver mismatch: {idf_s!r}")
+
+          base_cmd = [sys.executable, esptool] if esptool.endswith(".py") else [esptool]
+          use_hyphen = "merge-bin" in subprocess.run(base_cmd + ["--help"], capture_output=True, text=True, check=True).stdout
+          placements = [("bootloader.bin", 0x0, build_dir / "bootloader.bin"), ("partitions.bin", 0x8000, build_dir / "partitions.bin")]
+          if manifest["boot_app0_required"]:
+              placements.append(("boot_app0.bin", manifest["otadata"]["offset"], boot_app0_path))
+          placements += [("firmware.bin", manifest["app0"]["offset"], build_dir / "firmware.bin"), ("littlefs.bin", manifest["fs"]["offset"], build_dir / "littlefs.bin")]
+          placements.sort(key=lambda x: x[1])
+
+          merged_out = stage_dir / merged_name
+          cmd = base_cmd + ["--chip", "esp32s3", "merge-bin" if use_hyphen else "merge_bin", "-o", str(merged_out),
+                            "--flash-mode" if use_hyphen else "--flash_mode", "dio",
+                            "--flash-freq" if use_hyphen else "--flash_freq", exp_freq,
+                            "--flash-size" if use_hyphen else "--flash_size", "16MB",
+                            "--fill-flash-size", "16MB"]
+          for _, off, p in placements:
+              cmd += [f"0x{off:x}", str(p)]
+          subprocess.run(cmd, check=True)
+          merged = merged_out.read_bytes()
+          if len(merged) != manifest["flash_bytes"]:
+              sys.exit("Merged size != 16MB")
+
+          fs_off, fs_sz = manifest["fs"]["offset"], manifest["fs"]["size"]
+          with tempfile.TemporaryDirectory() as tmp:
+              sl, unp = pathlib.Path(tmp) / "lfs.bin", pathlib.Path(tmp) / "unp"
+              unp.mkdir()
+              sl.write_bytes(merged[fs_off:fs_off + fs_sz])
+              subprocess.run([mklittlefs, "-u", str(unp), "-b", "4096", "-p", "256", "-s", str(fs_sz), str(sl)], check=True)
+              for web in ("www/index.html.gz", "www/admin.html.gz"):
+                  if "<html" not in gzip.decompress((unp / web).read_bytes()).decode("utf-8").lower():
+                      sys.exit(f"Bad HTML in {web}")
+
+          wf = "write-flash" if use_hyphen else "write_flash"
+          fm = "--flash-mode" if use_hyphen else "--flash_mode"
+          ff = "--flash-freq" if use_hyphen else "--flash_freq"
+          fsz = "--flash-size" if use_hyphen else "--flash_size"
+          (stage_dir / "FLASH_INSTRUCTIONS.txt").write_text(
+              f"SANTO HOTSPOT v1.0.0 - ESP32-S3 N16R8 (16MB DIO 80MHz, 8MB OPI PSRAM)\n"
+              f"esptool.py --chip esp32s3 --baud 921600 {wf} -z {fm} dio {ff} {exp_freq} {fsz} 16MB 0x0 {merged_name}\n",
+              encoding="utf-8",
+          )
+          print(f"Verified & merged {merged_name} ({len(merged):,} bytes, idf_ver={idf_s}).")
+          PY
+          cp "$PROJECT_DIR/.pio/build/$PIO_ENV/bootloader.bin" "$STAGE_DIR/bootloader.bin"
+          cp "$PROJECT_DIR/.pio/build/$PIO_ENV/partitions.bin" "$STAGE_DIR/partitions.bin"
+          if [ "$BOOT_APP0_REQUIRED" = "true" ]; then cp "$BOOT_APP0" "$STAGE_DIR/boot_app0.bin"; fi
+          cp "$PROJECT_DIR/.pio/build/$PIO_ENV/firmware.bin" "$STAGE_DIR/firmware.bin"
+          cp "$PROJECT_DIR/.pio/build/$PIO_ENV/littlefs.bin" "$STAGE_DIR/littlefs.bin"
+          cp -r "$LOG_DIR" "$STAGE_DIR/ci_logs"
+          (cd "$STAGE_DIR" && sha256sum *.bin FLASH_INSTRUCTIONS.txt > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload verified build artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SANTO-HOTSPOT-v1.0.0-ESP32S3-N16R8-verified
+          path: artifacts/
+          retention-days: 30
+          if-no-files-found: error

@@ -1,0 +1,18 @@
+# Build outputs & caches
+.pio/
+__pycache__/
+*.py[cod]
+ci_logs/
+artifacts/
+_ci_extracted/
+
+# Never commit prebuilt or legacy binaries
+*.bin
+
+# Never commit secrets or Firebase credentials
+.env
+.env.*
+*serviceAccount*.json
+*service-account*.json
+*.pem.key
+*.key
